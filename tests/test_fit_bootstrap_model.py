@@ -19,8 +19,6 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import math
-
 import astropy.table
 import numpy as np
 import pytest
@@ -233,7 +231,6 @@ def test_fit_psf(config_fitter_psfs, tables_psf_fits):
         params_init = psf_model_init.parameters()
         params_fit = psf_model_fit.parameters()
         assert len(params_init) == len(params_fit)
-        sigma_min_sq = config_data_psf.config.sigma_min**2
         for p_init, p_meas in zip(params_init, params_fit):
             assert p_meas.fixed == p_init.fixed
             if p_meas.fixed:
@@ -248,10 +245,50 @@ def test_fit_psf(config_fitter_psfs, tables_psf_fits):
                 elif isinstance(p_init, g2f.RhoParameterD):
                     atol, rtol = 0.05, 0.1
                 elif isinstance(p_init, g2f.SigmaXParameterD) or isinstance(p_init, g2f.SigmaYParameterD):
-                    value = math.sqrt(value**2 + sigma_min_sq)
+                    atol, rtol = 0.01, 0.1
                 else:
                     atol, rtol = 0.01, 0.1
                 assert np.isclose(p_init.value, value, atol=atol, rtol=rtol)
+
+
+def test_fit_psf_shape():
+    """Test that the PSF table has the size and shape of the PSF itself,
+    whatever the smallest size that the fit allows.
+    """
+    sigma_x, sigma_y, rho = 2.0, 1.6, 0.3
+    results = {}
+    for sigma_min in (0.8, 1.2):
+        config = CatalogPsfFitterConfig(
+            model=SourceConfig(
+                component_groups={
+                    "": ComponentGroupConfig(
+                        centroids={
+                            "default": CentroidConfig(
+                                x=ParameterConfig(value_initial=12.5), y=ParameterConfig(value_initial=12.5)
+                            ),
+                        },
+                        components_gauss={
+                            "gauss": GaussianComponentConfig(
+                                flux=FluxParameterConfig(value_initial=1.0, fixed=True),
+                                size_x=ParameterConfig(value_initial=sigma_x),
+                                size_y=ParameterConfig(value_initial=sigma_y),
+                                rho=ParameterConfig(value_initial=rho),
+                            ),
+                        },
+                    )
+                }
+            ),
+            sigma_min=sigma_min,
+        )
+        config_boot = CatalogPsfBootstrapConfig(
+            observation=NoisyPsfObservationConfig(n_rows=25, n_cols=25, gain=1e8), n_sources=1
+        )
+        catexp = CatalogExposurePsfBootstrap(config=config, config_boot=config_boot)
+        results[sigma_min] = CatalogPsfFitter().fit(catexp=catexp, config_data=catexp)[0]
+    for sigma_min, row in results.items():
+        assert np.isclose(row["mpf_psf_gauss_sigma_x"], sigma_x, rtol=1e-3), sigma_min
+        assert np.isclose(row["mpf_psf_gauss_sigma_y"], sigma_y, rtol=1e-3), sigma_min
+        assert np.isclose(row["mpf_psf_gauss_rho"], rho, atol=1e-3), sigma_min
 
 
 def test_fit_source(config_fitter_source, config_data_sources):

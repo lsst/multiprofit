@@ -594,6 +594,15 @@ class CatalogPsfFitter:
             if is_sigma:
                 param.value = math.sqrt(max(param.value**2 - sigma_min_sq, 0.1))
 
+        keys_by_param = {param: f"{prefix}{key}" for key, param in params.items()}
+        columns_ellipse = [
+            tuple(
+                keys_by_param[param]
+                for param in (comp.ellipse.size_x_param, comp.ellipse.size_y_param, comp.ellipse.rho_param)
+            )
+            for comp in psf_model.components
+        ]
+
         # dummy size for first iteration
         size, size_new = 0, 0
         fitInputs = FitInputsDummy()
@@ -652,9 +661,18 @@ class CatalogPsfFitter:
                 for (key, (param, is_sigma)), value in zip(columns_param.items(), result_full.params_best):
                     param.value_transformed = value
                     value = param.value
-                    if is_sigma:
-                        value = math.sqrt(sigma_min_sq**2 + value**2)
                     results[key][idx] = value
+                # The model was convolved with a round Gaussian of size
+                # sigma_min. Store the size and shape after the convolution.
+                for key_x, key_y, key_rho in columns_ellipse:
+                    var_x = results[key_x][idx] ** 2
+                    var_y = results[key_y][idx] ** 2
+                    cov = results[key_rho][idx] * math.sqrt(var_x * var_y)
+                    var_x += sigma_min_sq
+                    var_y += sigma_min_sq
+                    results[key_x][idx] = math.sqrt(var_x)
+                    results[key_y][idx] = math.sqrt(var_y)
+                    results[key_rho][idx] = cov / math.sqrt(var_x * var_y)
 
                 time_final = time.process_time()
                 results[f"{prefix}time_full"][idx] = time_final - time_init
