@@ -50,7 +50,7 @@ from lsst.multiprofit.fitting.fit_psf import (
 )
 from lsst.multiprofit.fitting.fit_source import CatalogSourceFitterConfig, CatalogSourceFitterConfigData
 from lsst.multiprofit.modelconfig import ModelConfig
-from lsst.multiprofit.modeller import ModelFitConfig
+from lsst.multiprofit.modeller import ModelFitConfig, Modeller
 from lsst.multiprofit.observationconfig import CoordinateSystemConfig
 from lsst.multiprofit.plotting import ErrorValues, plot_catalog_bootstrap, plot_loglike
 from lsst.multiprofit.sourceconfig import ComponentGroupConfig, SourceConfig
@@ -392,6 +392,53 @@ def test_fit_source(config_fitter_source, config_data_sources):
     if plot:
         plt.tight_layout()
         plt.show()
+
+
+def fit_errors(config_fitter_source, config_data_sources, modeller=None, **kwargs):
+    """Fit all sources, and return the values and errors of the parameters."""
+    config = CatalogSourceFitterConfig(
+        config_fit=config_fitter_source.config.config_fit,
+        config_model=config_fitter_source.config.config_model,
+        convert_cen_xy_to_radec=False,
+        **kwargs,
+    )
+    fitter = CatalogSourceFitterBootstrap(**({} if modeller is None else {"modeller": modeller}))
+    results = fitter.fit(
+        catalog_multi=next(iter(config_data_sources.values())).get_catalog(),
+        catexps=list(config_data_sources.values()),
+        config_data=CatalogSourceFitterConfigData(channels=config_fitter_source.channels, config=config),
+    )
+    assert np.sum(results["mpf_unknown_flag"]) == 0
+    columns = [column for column in results.colnames if f"{column}_err" in results.colnames]
+    assert len(columns) > 5
+    return tuple(
+        np.array([results[f"{column}{suffix}"] for column in columns], dtype=float) for suffix in ("", "_err")
+    )
+
+
+class ModellerNegativeVariance(Modeller):
+    """A modeller whose variances from the Jacobian have an invalid value."""
+
+    @staticmethod
+    def compute_variances(model, **kwargs):
+        variances = np.array(Modeller.compute_variances(model, **kwargs))
+        if "options" not in kwargs:
+            variances[2] = -1
+        return variances
+
+
+@pytest.mark.parametrize("no_covar", [False, True])
+def test_errors_fallback(config_fitter_source, config_data_sources, no_covar):
+    """Test that the Hessian is used if the Jacobian gives no valid error."""
+    kwargs = {"compute_errors_no_covar": no_covar}
+    values, errors = fit_errors(config_fitter_source, config_data_sources, **kwargs)
+    values_fallback, errors_fallback = fit_errors(
+        config_fitter_source, config_data_sources, modeller=ModellerNegativeVariance(), **kwargs
+    )
+    np.testing.assert_array_equal(values, values_fallback)
+    assert np.isfinite(errors).all()
+    # The errors from the Hessian do not have the priors
+    np.testing.assert_allclose(errors_fallback, errors, rtol=0.5)
 
 
 class CatalogSourceFitterRaDec(CatalogSourceFitterBootstrap):

@@ -893,11 +893,13 @@ class CatalogSourceFitterABC(ABC, pydantic.BaseModel):
         # Configure default options for calls to compute_variances
         # keys are for values of return_negative
         kwargs_err_default = {
-            True: {
-                "options": g2f.HessianOptions(findiff_add=1e-3, findiff_frac=1e-3),
+            return_negative: {
+                "options": g2f.HessianOptions(
+                    return_negative=return_negative, findiff_add=findiff, findiff_frac=findiff
+                ),
                 "use_diag_only": config.compute_errors_no_covar,
-            },
-            False: {"options": g2f.HessianOptions(findiff_add=1e-6, findiff_frac=1e-6)},
+            }
+            for return_negative, findiff in ((True, 1e-3), (False, 1e-6))
         }
 
         range_idx = range(n_rows)
@@ -1035,25 +1037,27 @@ class CatalogSourceFitterABC(ABC, pydantic.BaseModel):
                 if compute_errors:
                     errors = []
                     model_eval = model
-                    errors_iter = None
+
+                    def add_errors(**kwargs):
+                        """Compute errors and count the invalid values."""
+                        with np.errstate(divide="ignore", invalid="ignore"):
+                            errors_new = np.sqrt(
+                                self.modeller.compute_variances(model_eval, transformed=False, **kwargs)
+                            )
+                        errors.append((errors_new, np.sum(~((errors_new > 0) & np.isfinite(errors_new)))))
+
                     for param in params_free_missing:
                         param.fixed = True
 
                     if config.compute_errors_from_jacobian:
                         try:
-                            errors_iter = np.sqrt(
-                                self.modeller.compute_variances(
-                                    model_eval,
-                                    transformed=False,
-                                    use_diag_only=config.compute_errors_no_covar,
-                                )
-                            )
-                            errors.append((errors_iter, np.sum(~(errors_iter > 0))))
+                            add_errors(use_diag_only=config.compute_errors_no_covar)
                         except Exception:
                             pass
-                    # If computing errors from the Jacobian didn't work, or if
-                    # it was disabled in the config, try the Hessian
-                    if errors_iter is None:
+                    # If the Jacobian didn't give valid errors for all
+                    # parameters, or if it was disabled in the config, try the
+                    # Hessian
+                    if not errors or errors[-1][1] > 0:
                         img_data_old = []
                         if errors_hessian_bestfit:
                             # Model sans prior
@@ -1074,8 +1078,8 @@ class CatalogSourceFitterABC(ABC, pydantic.BaseModel):
                                 # + rng.standard_normal(img.size)*(
                                 #   obs.sigma_inv.data.flat)
 
-                        # Try without forcing all of the Hessian terms to be
-                        # negative first. At the optimum they should be, but
+                        # Try without forcing the diagonal of the Hessian to be
+                        # negative first. At the optimum it should be, but
                         # in practice the best-fit values are always at least
                         # a little off and so the sign is equally likely to be
                         # positive as negative.
@@ -1084,23 +1088,10 @@ class CatalogSourceFitterABC(ABC, pydantic.BaseModel):
                             if errors and errors[-1][1] == 0:
                                 break
                             try:
-                                errors_iter = np.sqrt(
-                                    self.modeller.compute_variances(
-                                        model_eval, transformed=False, **kwargs_err
-                                    )
-                                )
-                                errors.append((errors_iter, np.sum(~(errors_iter > 0))))
+                                add_errors(**kwargs_err)
                             except Exception:
                                 try:
-                                    errors_iter = np.sqrt(
-                                        self.modeller.compute_variances(
-                                            model_eval,
-                                            transformed=False,
-                                            use_svd=True,
-                                            **kwargs_err,
-                                        )
-                                    )
-                                    errors.append((errors_iter, np.sum(~(errors_iter > 0))))
+                                    add_errors(use_svd=True, **kwargs_err)
                                 except Exception:
                                     pass
                         # Return the data to its original noisy values
@@ -1110,7 +1101,7 @@ class CatalogSourceFitterABC(ABC, pydantic.BaseModel):
                                 obs.image.data.flat = img_datum_old.flat
                     # Save and optionally plot the errors
                     if errors:
-                        idx_min = np.argmax([err[1] for err in errors])
+                        idx_min = np.argmin([err[1] for err in errors])
                         errors = errors[idx_min][0]
                         if plot:
                             errors_plot = np.clip(errors, 0, 1000)
