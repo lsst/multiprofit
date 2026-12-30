@@ -989,7 +989,7 @@ class CatalogSourceFitterABC(ABC, pydantic.BaseModel):
                     loglike_init, loglike_new = self.modeller.fit_model_linear(
                         model=model, ratio_min=0.01, validate=True
                     )
-                    loglike_final = max(loglike_init, loglike_new)
+                    loglike_final = max(loglike_init, loglike_new, key=sum)
                     results[f"{prefix}delta_lnL_fit_linear"][idx] = np.sum(loglike_new) - np.sum(loglike_init)
 
                     if params_free_missing:
@@ -1015,8 +1015,9 @@ class CatalogSourceFitterABC(ABC, pydantic.BaseModel):
 
                 if fit_psmodel_final:
                     cen_x, cen_y = results[key_cen_x_psmodel][idx], results[key_cen_y_psmodel][idx]
-                    cenx_psmodel.value = cen_x
-                    ceny_psmodel.value = cen_y
+                    # The results have the offset to catalog coordinates added
+                    cenx_psmodel.value = cen_x - config.centroid_pixel_offset
+                    ceny_psmodel.value = cen_y - config.centroid_pixel_offset
                     model_psf = g2f.ModelD(data=data, psfmodels=psf_models, sources=sources_psmodel)
                     _ = self.modeller.fit_model_linear(model_psf)
                     model_psf.setup_evaluators(evaluatormode=g2f.EvaluatorMode.loglike)
@@ -1024,7 +1025,12 @@ class CatalogSourceFitterABC(ABC, pydantic.BaseModel):
                     # Reset fluxes for the next fit
                     for param in fluxes_psmodel.values():
                         param.value = 1.0
-                    results[f"{prefix}delta_lnL_fit_ps"][idx] = loglike_final[0] - loglike_psfmodel[0]
+                    # The last element is that of the priors, which the point
+                    # source does not have
+                    n_obs = len(data)
+                    results[f"{prefix}delta_lnL_fit_ps"][idx] = sum(loglike_final[:n_obs]) - sum(
+                        loglike_psfmodel[:n_obs]
+                    )
 
                 if compute_errors:
                     errors = []

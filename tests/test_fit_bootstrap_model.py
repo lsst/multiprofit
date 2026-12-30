@@ -392,3 +392,66 @@ def test_fit_source(config_fitter_source, config_data_sources):
     if plot:
         plt.tight_layout()
         plt.show()
+
+
+class CatalogSourceFitterRaDec(CatalogSourceFitterBootstrap):
+    """A bootstrap fitter with a simple conversion to sky coordinates."""
+
+    def get_model_radec(self, source, cen_x, cen_y):
+        return cen_x / 3600.0, cen_y / 3600.0
+
+
+@pytest.mark.parametrize("backgrounds", [(3e4, 10, 10), (10, 10, 3e4)])
+def test_fit_psmodel_final(channels, tables_psf_fits, backgrounds):
+    """Test the likelihood difference between the fit and a point source."""
+    bands = tuple(channels.values())
+    # One of the bands is so noisy that it says little about the size, and the
+    # result must not depend on its place.
+    delta_lnls = {}
+    for size in (1e-3, 2.0):
+        config_data = CatalogSourceFitterConfigData(
+            channels=bands,
+            config=CatalogSourceFitterConfig(
+                config_fit=ModelFitConfig(fit_linear_iter=3),
+                config_model=ModelConfig(
+                    sources={
+                        "": SourceConfig(
+                            component_groups={
+                                "": ComponentGroupConfig(
+                                    components_gauss={
+                                        "gauss": GaussianComponentConfig(
+                                            flux=FluxParameterConfig(value_initial=5000),
+                                            rho=ParameterConfig(value_initial=0, fixed=True),
+                                            size_x=ParameterConfig(value_initial=size, fixed=True),
+                                            size_y=ParameterConfig(value_initial=size, fixed=True),
+                                        )
+                                    },
+                                )
+                            }
+                        ),
+                    },
+                ),
+                centroid_pixel_offset=-0.5,
+                fit_psmodel_final=True,
+            ),
+        )
+        catexps = [
+            CatalogExposureSourcesBootstrap(
+                config_boot=CatalogSourceBootstrapConfig(
+                    observation=NoisyObservationConfig(
+                        n_rows=shape_img[0], n_cols=shape_img[1], band=channel.name, background=background
+                    ),
+                    n_sources=n_sources,
+                ),
+                table_psf_fits=tables_psf_fits[channel],
+            )
+            for channel, background in zip(bands, backgrounds)
+        ]
+        results = CatalogSourceFitterRaDec().fit(
+            catalog_multi=catexps[0].get_catalog(), catexps=catexps, config_data=config_data
+        )
+        assert np.sum(results["mpf_unknown_flag"]) == 0
+        delta_lnls[size] = results["mpf_delta_lnL_fit_ps"]
+    # A tiny source is a point source, up to the tolerance of the fit.
+    assert np.all(np.abs(delta_lnls[1e-3]) < 1)
+    assert np.all(delta_lnls[2.0] > 50)
