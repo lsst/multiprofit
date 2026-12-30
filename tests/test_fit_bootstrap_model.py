@@ -441,6 +441,17 @@ def test_errors_fallback(config_fitter_source, config_data_sources, no_covar):
     np.testing.assert_allclose(errors_fallback, errors, rtol=0.5)
 
 
+def test_errors_covariances(config_fitter_source, config_data_sources):
+    """Test that the errors have the covariances by default."""
+    _, errors = fit_errors(config_fitter_source, config_data_sources)
+    _, errors_covar = fit_errors(config_fitter_source, config_data_sources, compute_errors_no_covar=False)
+    _, errors_no_covar = fit_errors(config_fitter_source, config_data_sources, compute_errors_no_covar=True)
+    np.testing.assert_array_equal(errors, errors_covar)
+    ratio = errors_covar / errors_no_covar
+    assert (ratio > 1 - 1e-6).all()
+    assert (np.max(ratio, axis=0) > 1.1).all()
+
+
 class CatalogSourceFitterRaDec(CatalogSourceFitterBootstrap):
     """A bootstrap fitter with a simple conversion to sky coordinates."""
 
