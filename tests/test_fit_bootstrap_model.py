@@ -19,8 +19,6 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import math
-
 import astropy.table
 import numpy as np
 import pytest
@@ -52,7 +50,7 @@ from lsst.multiprofit.fitting.fit_psf import (
 )
 from lsst.multiprofit.fitting.fit_source import CatalogSourceFitterConfig, CatalogSourceFitterConfigData
 from lsst.multiprofit.modelconfig import ModelConfig
-from lsst.multiprofit.modeller import ModelFitConfig
+from lsst.multiprofit.modeller import ModelFitConfig, Modeller
 from lsst.multiprofit.observationconfig import CoordinateSystemConfig
 from lsst.multiprofit.plotting import ErrorValues, plot_catalog_bootstrap, plot_loglike
 from lsst.multiprofit.sourceconfig import ComponentGroupConfig, SourceConfig
@@ -233,7 +231,6 @@ def test_fit_psf(config_fitter_psfs, tables_psf_fits):
         params_init = psf_model_init.parameters()
         params_fit = psf_model_fit.parameters()
         assert len(params_init) == len(params_fit)
-        sigma_min_sq = config_data_psf.config.sigma_min**2
         for p_init, p_meas in zip(params_init, params_fit):
             assert p_meas.fixed == p_init.fixed
             if p_meas.fixed:
@@ -248,10 +245,50 @@ def test_fit_psf(config_fitter_psfs, tables_psf_fits):
                 elif isinstance(p_init, g2f.RhoParameterD):
                     atol, rtol = 0.05, 0.1
                 elif isinstance(p_init, g2f.SigmaXParameterD) or isinstance(p_init, g2f.SigmaYParameterD):
-                    value = math.sqrt(value**2 + sigma_min_sq)
+                    atol, rtol = 0.01, 0.1
                 else:
                     atol, rtol = 0.01, 0.1
                 assert np.isclose(p_init.value, value, atol=atol, rtol=rtol)
+
+
+def test_fit_psf_shape():
+    """Test that the PSF table has the size and shape of the PSF itself,
+    whatever the smallest size that the fit allows.
+    """
+    sigma_x, sigma_y, rho = 2.0, 1.6, 0.3
+    results = {}
+    for sigma_min in (0.8, 1.2):
+        config = CatalogPsfFitterConfig(
+            model=SourceConfig(
+                component_groups={
+                    "": ComponentGroupConfig(
+                        centroids={
+                            "default": CentroidConfig(
+                                x=ParameterConfig(value_initial=12.5), y=ParameterConfig(value_initial=12.5)
+                            ),
+                        },
+                        components_gauss={
+                            "gauss": GaussianComponentConfig(
+                                flux=FluxParameterConfig(value_initial=1.0, fixed=True),
+                                size_x=ParameterConfig(value_initial=sigma_x),
+                                size_y=ParameterConfig(value_initial=sigma_y),
+                                rho=ParameterConfig(value_initial=rho),
+                            ),
+                        },
+                    )
+                }
+            ),
+            sigma_min=sigma_min,
+        )
+        config_boot = CatalogPsfBootstrapConfig(
+            observation=NoisyPsfObservationConfig(n_rows=25, n_cols=25, gain=1e8), n_sources=1
+        )
+        catexp = CatalogExposurePsfBootstrap(config=config, config_boot=config_boot)
+        results[sigma_min] = CatalogPsfFitter().fit(catexp=catexp, config_data=catexp)[0]
+    for sigma_min, row in results.items():
+        assert np.isclose(row["mpf_psf_gauss_sigma_x"], sigma_x, rtol=1e-3), sigma_min
+        assert np.isclose(row["mpf_psf_gauss_sigma_y"], sigma_y, rtol=1e-3), sigma_min
+        assert np.isclose(row["mpf_psf_gauss_rho"], rho, atol=1e-3), sigma_min
 
 
 def test_fit_source(config_fitter_source, config_data_sources):
@@ -355,3 +392,124 @@ def test_fit_source(config_fitter_source, config_data_sources):
     if plot:
         plt.tight_layout()
         plt.show()
+
+
+def fit_errors(config_fitter_source, config_data_sources, modeller=None, **kwargs):
+    """Fit all sources, and return the values and errors of the parameters."""
+    config = CatalogSourceFitterConfig(
+        config_fit=config_fitter_source.config.config_fit,
+        config_model=config_fitter_source.config.config_model,
+        convert_cen_xy_to_radec=False,
+        **kwargs,
+    )
+    fitter = CatalogSourceFitterBootstrap(**({} if modeller is None else {"modeller": modeller}))
+    results = fitter.fit(
+        catalog_multi=next(iter(config_data_sources.values())).get_catalog(),
+        catexps=list(config_data_sources.values()),
+        config_data=CatalogSourceFitterConfigData(channels=config_fitter_source.channels, config=config),
+    )
+    assert np.sum(results["mpf_unknown_flag"]) == 0
+    columns = [column for column in results.colnames if f"{column}_err" in results.colnames]
+    assert len(columns) > 5
+    return tuple(
+        np.array([results[f"{column}{suffix}"] for column in columns], dtype=float) for suffix in ("", "_err")
+    )
+
+
+class ModellerNegativeVariance(Modeller):
+    """A modeller whose variances from the Jacobian have an invalid value."""
+
+    @staticmethod
+    def compute_variances(model, **kwargs):
+        variances = np.array(Modeller.compute_variances(model, **kwargs))
+        if "options" not in kwargs:
+            variances[2] = -1
+        return variances
+
+
+@pytest.mark.parametrize("no_covar", [False, True])
+def test_errors_fallback(config_fitter_source, config_data_sources, no_covar):
+    """Test that the Hessian is used if the Jacobian gives no valid error."""
+    kwargs = {"compute_errors_no_covar": no_covar}
+    values, errors = fit_errors(config_fitter_source, config_data_sources, **kwargs)
+    values_fallback, errors_fallback = fit_errors(
+        config_fitter_source, config_data_sources, modeller=ModellerNegativeVariance(), **kwargs
+    )
+    np.testing.assert_array_equal(values, values_fallback)
+    assert np.isfinite(errors).all()
+    # The errors from the Hessian do not have the priors
+    np.testing.assert_allclose(errors_fallback, errors, rtol=0.5)
+
+
+def test_errors_covariances(config_fitter_source, config_data_sources):
+    """Test that the errors have the covariances by default."""
+    _, errors = fit_errors(config_fitter_source, config_data_sources)
+    _, errors_covar = fit_errors(config_fitter_source, config_data_sources, compute_errors_no_covar=False)
+    _, errors_no_covar = fit_errors(config_fitter_source, config_data_sources, compute_errors_no_covar=True)
+    np.testing.assert_array_equal(errors, errors_covar)
+    ratio = errors_covar / errors_no_covar
+    assert (ratio > 1 - 1e-6).all()
+    assert (np.max(ratio, axis=0) > 1.1).all()
+
+
+class CatalogSourceFitterRaDec(CatalogSourceFitterBootstrap):
+    """A bootstrap fitter with a simple conversion to sky coordinates."""
+
+    def get_model_radec(self, source, cen_x, cen_y):
+        return cen_x / 3600.0, cen_y / 3600.0
+
+
+@pytest.mark.parametrize("backgrounds", [(3e4, 10, 10), (10, 10, 3e4)])
+def test_fit_psmodel_final(channels, tables_psf_fits, backgrounds):
+    """Test the likelihood difference between the fit and a point source."""
+    bands = tuple(channels.values())
+    # One of the bands is so noisy that it says little about the size, and the
+    # result must not depend on its place.
+    delta_lnls = {}
+    for size in (1e-3, 2.0):
+        config_data = CatalogSourceFitterConfigData(
+            channels=bands,
+            config=CatalogSourceFitterConfig(
+                config_fit=ModelFitConfig(fit_linear_iter=3),
+                config_model=ModelConfig(
+                    sources={
+                        "": SourceConfig(
+                            component_groups={
+                                "": ComponentGroupConfig(
+                                    components_gauss={
+                                        "gauss": GaussianComponentConfig(
+                                            flux=FluxParameterConfig(value_initial=5000),
+                                            rho=ParameterConfig(value_initial=0, fixed=True),
+                                            size_x=ParameterConfig(value_initial=size, fixed=True),
+                                            size_y=ParameterConfig(value_initial=size, fixed=True),
+                                        )
+                                    },
+                                )
+                            }
+                        ),
+                    },
+                ),
+                centroid_pixel_offset=-0.5,
+                fit_psmodel_final=True,
+            ),
+        )
+        catexps = [
+            CatalogExposureSourcesBootstrap(
+                config_boot=CatalogSourceBootstrapConfig(
+                    observation=NoisyObservationConfig(
+                        n_rows=shape_img[0], n_cols=shape_img[1], band=channel.name, background=background
+                    ),
+                    n_sources=n_sources,
+                ),
+                table_psf_fits=tables_psf_fits[channel],
+            )
+            for channel, background in zip(bands, backgrounds)
+        ]
+        results = CatalogSourceFitterRaDec().fit(
+            catalog_multi=catexps[0].get_catalog(), catexps=catexps, config_data=config_data
+        )
+        assert np.sum(results["mpf_unknown_flag"]) == 0
+        delta_lnls[size] = results["mpf_delta_lnL_fit_ps"]
+    # A tiny source is a point source, up to the tolerance of the fit.
+    assert np.all(np.abs(delta_lnls[1e-3]) < 1)
+    assert np.all(delta_lnls[2.0] > 50)

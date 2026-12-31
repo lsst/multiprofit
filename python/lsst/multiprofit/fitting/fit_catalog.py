@@ -76,8 +76,9 @@ class CatalogFitterConfig(pexConfig.Config):
         doc="Whether to estimate the Hessian from the Jacobian first, with finite differencing as a backup",
     )
     compute_errors_no_covar = pexConfig.Field[bool](
-        default=True,
-        doc="Whether to compute parameter errors independently, ignoring covariances",
+        default=False,
+        doc="Whether to compute parameter errors independently, ignoring covariances. "
+        "Such an error is too small unless all other parameters are known.",
     )
     config_fit = pexConfig.ConfigField[ModelFitConfig](default=ModelFitConfig, doc="Fitter configuration")
     fit_centroid = pexConfig.Field[bool](default=True, doc="Fit centroid parameters")
